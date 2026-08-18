@@ -1,64 +1,58 @@
+import { getAccount } from "../services/account";
 import { apiRequest } from "../services/api";
+import { appHref } from "../services/router";
+import { syncStudyData } from "../services/sync";
+import { setSyncStatus } from "./feedback";
+import { emptyState, pageShell } from "./shell";
 
 type Overview = { totalWords: number; learnedWords: number; reviewedWords: number; masteredWords: number; remainingWords: number; progressPercent: number };
 type StudyTime = { todaySeconds: number; totalSeconds: number; activeSessionId?: string | null };
 type TodayProgress = { mandatoryTotal: number; mandatoryCompleted: number; selfTotal: number; selfCompleted: number; newQuota: number; newCompleted: number; reviewRemaining?: number };
 type DashboardSummary = { overview: Overview; time: StudyTime; today: TodayProgress; activeDays: number };
-type User = { id: string; email: string; nickname: string };
 
-function formatDuration(seconds: number) { const totalMinutes = Math.max(0, Math.floor(seconds / 60)); if (totalMinutes < 60) return `${totalMinutes} 分钟`; const hours = Math.floor(totalMinutes / 60); const minutes = totalMinutes % 60; return minutes ? `${hours} 小时 ${minutes} 分钟` : `${hours} 小时`; }
-function stat(label: string, value: number, muted = false) { return `<div class="overview-stat${muted ? " muted" : ""}"><strong>${value.toLocaleString()}</strong><span>${label}</span></div>`; }
-function formatDate() { const now = new Date(); return `${now.getFullYear()}/${now.getMonth() + 1}/${now.getDate()}`; }
+function formatDuration(seconds: number) {
+  const minutes = Math.max(0, Math.floor(seconds / 60));
+  if (minutes < 60) return `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours} 小时${minutes % 60 ? ` ${minutes % 60} 分钟` : ""}`;
+}
 
-async function loadDashboard() {
-  const [summary, me] = await Promise.all([
-    apiRequest<DashboardSummary>("/study/dashboard-summary"),
-    apiRequest<{ user: User }>("/auth/me"),
-  ]);
-  return { ...summary, user: me.user };
+function stat(label: string, value: number) {
+  return `<div class="overview-stat"><strong>${value.toLocaleString()}</strong><span>${label}</span></div>`;
+}
+
+function savedSessionRoute(userId: string) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(`study-session-v1:${userId}`) || "null") as { mode?: string; index?: number; queueIds?: string[] } | null;
+    if (!saved?.mode || !saved.queueIds?.length || Number(saved.index) >= saved.queueIds.length) return null;
+    const route = saved.mode === "mandatory" ? "/study/review" : saved.mode === "self" ? "/study/self" : "/study/new";
+    return { route, remaining: saved.queueIds.length - Number(saved.index || 0) };
+  } catch { return null; }
 }
 
 export async function mountDashboard(root: HTMLElement) {
-  root.innerHTML = `<div class="dashboard-shell"><div class="dashboard-loading">正在加载你的学习数据…</div></div>`;
   try {
-    const { overview, time, today, activeDays, user } = await loadDashboard();
-    const reviewRemaining = Math.max(0, today.reviewRemaining ?? (today.mandatoryTotal - today.mandatoryCompleted));
+    const [summary, user] = await Promise.all([apiRequest<DashboardSummary>("/study/dashboard-summary"), getAccount()]);
+    const { overview, time, today, activeDays } = summary;
+    const reviewRemaining = Math.max(0, today.reviewRemaining ?? today.mandatoryTotal - today.mandatoryCompleted);
     const reviewRequired = reviewRemaining > 0;
-    const reviewTotal = today.mandatoryTotal;
-    const reviewCompleted = Math.min(today.mandatoryCompleted, reviewTotal);
-    const newCompleted = Math.min(today.newCompleted, today.newQuota);
-    const newRemaining = Math.max(0, today.newQuota - newCompleted);
-    const reviewLabel = reviewTotal > 0 ? `${reviewCompleted}/${reviewTotal}` : "今日已完成";
-    const newLabel = reviewRequired ? "完成今日复习后解锁" : newRemaining > 0 ? `剩余 ${newRemaining} 个` : "今日新词已完成";
-    root.innerHTML = `
-      <div class="dashboard-shell">
-        <header class="dashboard-header">
-          <div><div class="dashboard-date">${formatDate()}</div><div class="dashboard-brand">考研英语核心词</div><div class="dashboard-subtitle">FSRS-6 智能学习系统</div></div>
-          <div class="dashboard-account"><span class="dashboard-user">${user.nickname}</span><a href="/settings">设置</a><button id="dashboard-logout" type="button">退出登录</button></div>
-        </header>
-        <main>
-          <section class="dashboard-progress-card">
-            <div class="section-title">总进度</div>
-            <div class="progress-track"><span style="width:${Math.min(100, Math.max(0, overview.progressPercent))}%"></span></div>
-            <div class="overview-stats">
-              ${stat("总词数", overview.totalWords)}${stat("已背", overview.learnedWords)}${stat("已复习", overview.reviewedWords)}${stat("已掌握", overview.masteredWords)}${stat("剩余", overview.remainingWords, true)}
-            </div>
-          </section>
-          <section class="dashboard-time-grid"><div class="dashboard-time-card"><span>今日学习时长</span><strong>${formatDuration(time.todaySeconds)}</strong></div><div class="dashboard-time-card"><span>总学习时长</span><strong>${formatDuration(time.totalSeconds)}</strong></div><div class="dashboard-time-card"><span>活跃天数</span><strong>${activeDays}</strong></div></section>
-          <section class="dashboard-actions">
-            <a class="study-action review-required" href="/study/review"><span class="study-action-title">${reviewRequired ? "先完成今日复习" : "开始复习"}</span><span class="study-action-desc">${reviewRequired ? `还有 ${reviewRemaining} 项 · 已完成 ${reviewLabel}` : reviewLabel}</span><span class="study-action-arrow">→</span></a>
-            <div class="study-action ${reviewRequired ? "locked" : ""}" ${reviewRequired ? `aria-disabled="true" data-locked="1"` : ""}>
-              <span class="study-action-title">学习新词</span>
-              <span class="study-action-desc">${newLabel} · ${newCompleted}/${today.newQuota}</span>
-              <span class="study-action-arrow">${reviewRequired ? "🔒" : newRemaining > 0 ? "→" : "✓"}</span>
-              ${reviewRequired || newRemaining === 0 ? "" : `<a class="study-action-cover" href="/study/new" aria-label="开始学习新词"></a>`}
-            </div>
-            <a class="study-action" href="/study/self"><span class="study-action-title">自主复习</span><span class="study-action-desc">按照 FSRS 当前到期状态复习已经学习过的单词</span><span class="study-action-arrow">→</span></a>
-          </section>
-        </main>
-      </div>`;
-    document.getElementById("dashboard-logout")?.addEventListener("click", async () => { const button = document.getElementById("dashboard-logout") as HTMLButtonElement | null; if (button) { button.disabled = true; button.textContent = "退出中…"; } try { await apiRequest("/auth/logout", { method: "POST" }); } finally { location.href = "/login"; } });
+    const newRemaining = Math.max(0, today.newQuota - today.newCompleted);
+    const saved = savedSessionRoute(user.id);
+    const body = `${saved ? `<section class="resume-strip"><div><strong>继续上次学习</strong><span>还有 ${saved.remaining} 项未完成</span></div><a class="button primary-button" href="${appHref(saved.route)}">继续</a></section>` : ""}
+      <div class="dashboard-grid"><div class="dashboard-main">
+        <section class="panel"><div class="panel-title"><div><span class="section-kicker">总进度</span><strong>核心词掌握情况</strong></div><span>${overview.learnedWords} / ${overview.totalWords}</span></div>
+          ${overview.totalWords ? `<div class="progress-summary"><div class="progress-ring" style="--value:${Math.min(100, overview.progressPercent)}"><span>${Math.round(overview.progressPercent)}%</span></div><div class="progress-details"><h2>已学习 ${overview.learnedWords} 个词</h2><p>继续完成每日复习，FSRS 会按记忆状态安排下一次出现。</p><div class="progress-track"><span style="width:${Math.min(100, overview.progressPercent)}%"></span></div></div></div><div class="overview-stats">${stat("总词数", overview.totalWords)}${stat("已学习", overview.learnedWords)}${stat("已复习", overview.reviewedWords)}${stat("已掌握", overview.masteredWords)}${stat("未学习", overview.remainingWords)}</div>` : emptyState("还没有可学习的词", "请先在“我的词库”中启用或导入词库。", `<a class="button primary-button" href="${appHref("/vocabularies")}">管理词库</a>`) }
+        </section>
+        <section class="panel"><div class="panel-title"><div><span class="section-kicker">今日安排</span><strong>按顺序完成</strong></div></div><div class="study-mode-list">
+          <a class="study-mode review" href="${appHref("/study/review")}"><span class="study-mode-icon">复</span><span class="study-mode-copy"><strong>${reviewRequired ? "先完成今日复习" : "今日复习已完成"}</strong><span>${reviewRequired ? `还有 ${reviewRemaining} 项待复习` : `${today.mandatoryCompleted} 项已完成`}</span></span><span class="study-mode-value">${today.mandatoryCompleted}/${today.mandatoryTotal}</span></a>
+          ${reviewRequired || newRemaining === 0 ? `<div class="study-mode ${reviewRequired ? "locked" : ""}" aria-disabled="true"><span class="study-mode-icon">新</span><span class="study-mode-copy"><strong>学习新词</strong><span>${reviewRequired ? "完成今日复习后解锁" : "今日新词已完成"}</span></span><span class="study-mode-value">${today.newCompleted}/${today.newQuota}</span></div>` : `<a class="study-mode" href="${appHref("/study/new")}"><span class="study-mode-icon">新</span><span class="study-mode-copy"><strong>学习新词</strong><span>今天还可学习 ${newRemaining} 个词</span></span><span class="study-mode-value">${today.newCompleted}/${today.newQuota}</span></a>`}
+          <a class="study-mode self" href="${appHref("/study/self")}"><span class="study-mode-icon">自</span><span class="study-mode-copy"><strong>自主复习</strong><span>复习当前已到期的学习卡片</span></span><span class="study-mode-value">${today.selfCompleted} 次</span></a>
+        </div></section>
+      </div><aside class="dashboard-side"><section class="panel"><div class="panel-title"><div><span class="section-kicker">学习统计</span><strong>时间与坚持</strong></div></div><div class="metric-list"><div class="metric-row"><span>今日时长</span><strong>${formatDuration(time.todaySeconds)}</strong></div><div class="metric-row"><span>累计时长</span><strong>${formatDuration(time.totalSeconds)}</strong></div><div class="metric-row"><span>活跃天数</span><strong>${activeDays} 天</strong></div><div class="metric-row"><span>今日新词</span><strong>${today.newCompleted} 个</strong></div><div class="metric-row"><span>今日复习</span><strong>${today.mandatoryCompleted + today.selfCompleted} 次</strong></div></div></section></aside></div>`;
+    root.innerHTML = pageShell({ active: "/", title: `晚上好，${user.nickname}`, subtitle: "先完成到期复习，再开始今天的新词。", user, body, className: "dashboard-page" });
+    setSyncStatus(navigator.onLine ? "pending" : "offline", navigator.onLine ? "正在同步" : "本地记录会在联网后上传");
+    if (navigator.onLine) void syncStudyData().then(result => setSyncStatus("synced", result.uploaded ? `上传 ${result.uploaded} 条` : "已是最新")).catch(() => setSyncStatus("error", "稍后自动重试"));
   } catch (error) {
-    root.innerHTML = `<div class="dashboard-shell"><div class="dashboard-error"><h2>学习数据加载失败</h2><p>${error instanceof Error ? error.message : "请刷新页面后重试。"}</p></div></div>`;
+    root.innerHTML = `<main class="fatal-page"><h1>学习数据加载失败</h1><p>${error instanceof Error ? error.message : "请刷新页面后重试。"}</p><a href="${appHref("/")}">重新加载</a></main>`;
   }
 }

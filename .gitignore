@@ -1,6 +1,14 @@
 node_modules/
+.venv/
+.tmp/
+.playwright-cli/
+output/
 dist/
 .vite/
+*.tsbuildinfo
+__pycache__/
+*.py[cod]
+backend/instance/
 .DS_Store
 *.log
 .env

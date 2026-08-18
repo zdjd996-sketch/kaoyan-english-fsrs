@@ -23,9 +23,11 @@ jobs:
         with:
           node-version: 20
       - name: Install
-        run: npm install
+        run: npm ci
       - name: Type check
         run: npm run check
+      - name: Unit tests
+        run: npm run test:run
       - name: Build
         run: npm run build
       - name: Create SPA fallback
