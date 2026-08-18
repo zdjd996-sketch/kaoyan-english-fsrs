@@ -179,7 +179,7 @@ Frontend tooling will add focused unit tests for compatibility and merge logic. 
 4. Read-only Python compilation plus Flask API contract smoke tests against a temporary SQLite database. These tests exercise registration, login, vocabulary import, review submission, card restoration, settings, dashboard, history, and synchronization without changing backend source files.
 5. Browser tests for login, dashboard, all three study modes, multiple-choice result states, FSRS rating submission, pronunciation controls, example display, vocabulary import preview, full backup export, refresh, and cloud restoration.
 6. Desktop and mobile visual checks for blank pages, overlap, overflow, route refresh, console errors, and missing assets.
-7. A final `git diff -- backend` check must be empty.
+7. Capture a hash baseline for every file under `backend/` immediately before implementation and compare it after all work. The hashes must be identical. Any pre-existing user-owned backend diff remains untouched and is not treated as migration output.
 
 ## Acceptance Criteria
 
