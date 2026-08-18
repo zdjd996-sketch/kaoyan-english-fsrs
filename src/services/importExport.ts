@@ -1,45 +1,110 @@
-import * as XLSX from "xlsx";
 import { store } from "../db/db";
 import type { Word } from "../types";
+import { getAccount } from "./account";
 import { apiRequest } from "./api";
+import { createBackupV2, normalizeWordKey, parseImportFile } from "./backupCodec";
+import { mergeAccountImport } from "./importMerge";
+import { syncStudyData } from "./sync";
 
-function normalizeKey(value: string) { return value.trim().toLowerCase().replace(/\s+/g, " "); }
-function mergeWord(oldWord: Word | undefined, incoming: Word): Word {
-  if (!oldWord) return incoming;
-  return { ...oldWord, ...incoming, id: oldWord.id, meaning: incoming.meaning || oldWord.meaning, example: incoming.example || oldWord.example, type: incoming.type || oldWord.type, category: incoming.category || oldWord.category, tags: Array.from(new Set([...(oldWord.tags ?? []), ...(incoming.tags ?? [])])), examYears: Array.from(new Set([...(oldWord.examYears ?? []), ...(incoming.examYears ?? [])])).sort((a,b)=>a-b), hfCount: incoming.hfCount ?? oldWord.hfCount };
-}
-function normalizeWord(row: Record<string, unknown>): Word | null {
-  const pick=(...keys:string[])=>{for(const key of keys){const value=row[key];if(value!==undefined&&value!==null&&String(value).trim())return String(value).trim();}return "";};
-  const word=pick("word","Word","单词","词汇","英文","English","term");if(!word)return null;
-  const explicitId=pick("id","ID","编号"), meaning=pick("meaning","Meaning","释义","中文","中文释义","词义","translation","翻译"), example=pick("example","Example","例句","真题例句","sentence","Sentence","语境"), tagsText=pick("tags","Tags","标签","分类"), type=pick("type","Type","词性","词性/短语","part of speech","POS"), category=pick("category","Category","分类","类别"), hf=pick("hfCount","HFCount","词频","frequency","Frequency"), years=pick("examYears","ExamYears","年份","真题年份");
-  return {id:explicitId||`word-${normalizeKey(word)}`,word,meaning,example:example||undefined,type:type||undefined,category:category||undefined,tags:tagsText?tagsText.split(/[,，、;；|]/).map(s=>s.trim()).filter(Boolean):undefined,hfCount:hf&&!Number.isNaN(Number(hf))?Number(hf):undefined,examYears:years?years.split(/[,，、;；|]/).map(s=>Number(s.trim())).filter(Number.isFinite):undefined};
-}
-function parseCsv(text:string):Record<string,unknown>[] { const rows:string[][]=[];let row:string[]=[],cell="",quoted=false;for(let i=0;i<text.length;i++){const ch=text[i],next=text[i+1];if(ch==='"'&&quoted&&next==='"'){cell+='"';i++;}else if(ch==='"')quoted=!quoted;else if(ch===','&&!quoted){row.push(cell);cell="";}else if((ch==='\n'||ch==='\r')&&!quoted){if(ch==='\r'&&next==='\n')i++;row.push(cell);rows.push(row);row=[];cell="";}else cell+=ch;}if(cell||row.length){row.push(cell);rows.push(row);}const headers=(rows[0]??[]).map(h=>h.trim().replace(/^\uFEFF/,""));return rows.slice(1).filter(r=>r.some(Boolean)).map(r=>Object.fromEntries(headers.map((h,i)=>[h,r[i]??""]))); }
+type Settings = { dailyNewQuota: number; timezone: string; soundEnabled: boolean; autoPlayExample: boolean };
+type ReviewQuota = { dailyReviewQuota: number };
+type AvailableWords = { words: Array<Word & { source?: string }> };
 
-export async function importVocabularyFile(file:File){
-  const name=file.name.toLowerCase();let rows:Record<string,unknown>[]=[];
-  if(name.endsWith(".xlsx")||name.endsWith(".xls")){const wb=XLSX.read(await file.arrayBuffer(),{type:"array"});rows=XLSX.utils.sheet_to_json<Record<string,unknown>>(wb.Sheets[wb.SheetNames[0]],{defval:""});}
-  else if(name.endsWith(".csv"))rows=parseCsv(await file.text());
-  else if(name.endsWith(".json")){const data=JSON.parse(await file.text());rows=Array.isArray(data)?data:data.words??[];}
-  else throw new Error("只支持 .xlsx、.xls、.csv、.json");
-  const normalized=rows.map(normalizeWord).filter((x):x is Word=>Boolean(x));
-  const unique=new Map<string,Word>(); for(const word of normalized){const key=normalizeKey(word.word);unique.set(key,mergeWord(unique.get(key),word));}
-  if(!unique.size)throw new Error("没有识别到词汇，请确认存在“单词/word”列。");
-
-  const words=Array.from(unique.values());
-  try {
-    const remote = await apiRequest<{ id:string; name:string; inserted:number; updated:number; linked:number; words:Word[] }>("/vocabularies/import", { method:"POST", body:JSON.stringify({ name:file.name.replace(/\.(xlsx|xls|csv|json)$/i,"") || "我的词库", words }) });
-    const byLocal = new Map(words.map(w=>[normalizeKey(w.word),w]));
-    for(const remoteWord of remote.words){ const incoming=byLocal.get(normalizeKey(remoteWord.word)); await store.putWord(mergeWord(incoming,remoteWord)); }
-    return { imported: remote.linked, inserted: remote.inserted, updated: remote.updated, sourceRows: rows.length, skipped: rows.length-normalized.length, duplicates: normalized.length-unique.size, serverVocabularyId: remote.id, serverSynchronized: true };
-  } catch (error) {
-    // Logged-out/offline mode keeps the import local; the canonical cloud copy is created after login/retry.
-    const existing=await store.getWords(); const byWord=new Map(existing.map(w=>[normalizeKey(w.word),w])); const byId=new Map(existing.filter(w=>w.id).map(w=>[w.id!,w])); let inserted=0,updated=0;
-    for(const incoming of words){ const oldByWord=byWord.get(normalizeKey(incoming.word)); let word=mergeWord(oldByWord,incoming); const idOwner=word.id?byId.get(word.id):undefined; if(idOwner&&normalizeKey(idOwner.word)!==normalizeKey(word.word))word={...word,id:`word-${normalizeKey(word.word)}`}; await store.putWord(word); if(oldByWord)updated++;else inserted++; byWord.set(normalizeKey(word.word),word);if(word.id)byId.set(word.id,word); }
-    return { imported:words.length, inserted, updated, sourceRows:rows.length, skipped:rows.length-normalized.length, duplicates:normalized.length-unique.size, serverSynchronized:false, serverError:error instanceof Error?error.message:"unavailable" };
-  }
+function dateKey() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 }
 
-export async function importWords(words:Word[]){for(const word of words)await store.putWord(word);}
-export async function exportData(){const [words,cards,reviews]=await Promise.all([store.getWords(),store.getCards(),store.getReviews()]);return{schemaVersion:1,exportedAt:new Date().toISOString(),words,cards,reviews};}
-export function downloadJson(data:unknown,filename:string){const blob=new Blob([JSON.stringify(data,null,2)],{type:"application/json"});const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download=filename;a.click();URL.revokeObjectURL(url);}
+export function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+export function downloadJson(data: unknown, filename: string) {
+  downloadBlob(new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" }), filename);
+}
+
+async function hydrateAccountWords() {
+  const available = await apiRequest<AvailableWords>("/study/available");
+  for (const word of available.words) await store.putWord(word);
+  return store.getWords();
+}
+
+export async function exportAccountBackup() {
+  const [account, settings, reviewQuota] = await Promise.all([
+    getAccount(),
+    apiRequest<Settings>("/settings"),
+    apiRequest<ReviewQuota>("/settings/review-quota"),
+  ]);
+  await syncStudyData();
+  const [words, cards, reviews] = await Promise.all([hydrateAccountWords(), store.getCards(), store.getReviews()]);
+  const backup = createBackupV2({ account, settings: { ...settings, ...reviewQuota }, words, cards, reviews });
+  downloadJson(backup, `考研英语_账号备份_${dateKey()}.json`);
+  return backup;
+}
+
+export async function exportVocabularyExcel() {
+  const XLSX = await import("xlsx");
+  const words = await hydrateAccountWords();
+  const cards = new Map((await store.getCards()).map(row => [row.wordId, row.card]));
+  const rows = words.slice().sort((a, b) => a.word.localeCompare(b.word)).map(word => {
+    const card = word.id ? cards.get(word.id) : undefined;
+    return {
+      单词: word.word,
+      词性: word.type || "",
+      释义: word.meaning || "",
+      分类: word.category || "",
+      例句: word.example || "",
+      状态: card ? String(card.state) : "new",
+      稳定性: card?.stability ?? "",
+      难度: card?.difficulty ?? "",
+      复习次数: card?.reps ?? 0,
+      错误次数: card?.lapses ?? 0,
+    };
+  });
+  const sheet = XLSX.utils.json_to_sheet(rows);
+  sheet["!cols"] = [{ wch: 20 }, { wch: 10 }, { wch: 42 }, { wch: 14 }, { wch: 60 }, { wch: 12 }, { wch: 12 }, { wch: 10 }, { wch: 12 }, { wch: 12 }];
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, sheet, "单词表");
+  XLSX.writeFile(workbook, `考研英语_单词表_${dateKey()}.xlsx`);
+  return rows.length;
+}
+
+export async function exportReviewLogs() {
+  await syncStudyData();
+  const [account, reviews, words] = await Promise.all([getAccount(), store.getReviews(), store.getWords()]);
+  const wordById = new Map(words.filter(word => word.id).map(word => [word.id!, word.word]));
+  const data = {
+    schemaVersion: 2,
+    type: "review-log",
+    exportedAt: new Date().toISOString(),
+    account: { id: account.id, email: account.email, nickname: account.nickname },
+    totalLogs: reviews.length,
+    logs: reviews.map(review => ({ id: review.id, wordId: review.wordId, word: wordById.get(review.wordId) || "", reviewedAt: new Date(review.reviewedAt).toISOString(), rating: review.rating, reviewType: review.reviewType || "review" })),
+  };
+  downloadJson(data, `考研英语_复习日志_${dateKey()}.json`);
+  return reviews.length;
+}
+
+export async function importVocabularyFile(file: File) {
+  const parsed = await parseImportFile(file);
+  const result = await mergeAccountImport(parsed, file.name.replace(/\.(xlsx|xls|csv|json)$/i, ""));
+  return { imported: result.validWords, inserted: result.validWords, updated: 0, sourceRows: parsed.sourceRows, skipped: result.skipped, duplicates: result.duplicateWords, serverVocabularyId: result.vocabularyId, serverSynchronized: true };
+}
+
+export async function importWords(words: Word[]) {
+  const byWord = new Map<string, Word>();
+  for (const word of words) byWord.set(normalizeWordKey(word.word), word);
+  for (const word of byWord.values()) await store.putWord(word);
+}
+
+export async function exportData() {
+  const [words, cards, reviews] = await Promise.all([store.getWords(), store.getCards(), store.getReviews()]);
+  return createBackupV2({ words, cards, reviews });
+}

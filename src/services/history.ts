@@ -19,5 +19,13 @@ export type HistoryResponse = {
 };
 
 export async function getStudyHistory(days = 30): Promise<HistoryResponse> {
-  return apiRequest<HistoryResponse>(`/history?days=${Math.max(1, Math.min(days, 365))}`);
+  const response = await apiRequest<Omit<HistoryResponse, "days"> & { days: Array<HistoryDay & { reviews?: number; words?: number }> }>(`/history?days=${Math.max(1, Math.min(days, 365))}`);
+  return {
+    ...response,
+    days: response.days.map(day => ({
+      ...day,
+      totalReviews: Number(day.totalReviews ?? day.reviews ?? 0),
+      learnedWords: Number(day.learnedWords ?? day.words ?? 0),
+    })),
+  };
 }

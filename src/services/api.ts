@@ -101,3 +101,16 @@ export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T
   }
   return result;
 }
+
+export async function updateAccountSettings<T extends Record<string, unknown>>(payload: Partial<T>): Promise<T> {
+  const before = await apiRequest<T>("/settings");
+  if (Object.entries(payload).every(([key, value]) => before[key] === value)) return before;
+  try {
+    return await apiRequest<T>("/settings", { method: "PUT", body: JSON.stringify(payload) });
+  } catch (error) {
+    const current = await apiRequest<T>("/settings");
+    const persisted = Object.entries(payload).every(([key, value]) => current[key] === value);
+    if (persisted) return current;
+    throw error;
+  }
+}

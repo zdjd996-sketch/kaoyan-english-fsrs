@@ -88,8 +88,6 @@ export async function submitReviewToServer(review: StoredReview): Promise<Server
         difficulty: localCard.difficulty,
         dueAt: localCard.due.toISOString(),
         reviewCount: localCard.reps,
-        wrongCount: localCard.lapses,
-        correctCount: Math.max(0, localCard.reps - localCard.lapses),
       } : undefined,
     }),
   });

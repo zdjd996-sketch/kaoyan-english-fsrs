@@ -1,58 +1,21 @@
 import "./history.css";
+import { getAccount } from "../services/account";
 import { getStudyHistory } from "../services/history";
-import { renderNav } from "./nav";
-
-export async function mountHistory(root: HTMLElement) {
-  root.innerHTML = `<main class="shell page history-page"><header class="page-header"><div><h1>学习历史</h1><p>只显示已经发生学习的日期</p></div>${renderNav("/history")}</header><section class="panel" id="history-page"></section></main>`;
-  await renderHistory(root.querySelector("#history-page") as HTMLElement);
-}
-
-async function renderHistory(container: HTMLElement) {
-  try {
-    const history = await getStudyHistory(30);
-    const days = history.days
-      .filter(day => Number((day as any).reviews ?? (day as any).totalReviews ?? 0) > 0 || Number((day as any).words ?? (day as any).learnedWords ?? 0) > 0)
-      .slice()
-      .reverse();
-
-    container.innerHTML = `
-      <div class="history-overview">
-        <div class="history-overview-title">
-          <strong>最近 30 天</strong>
-          <span>${days.length ? `共 ${days.length} 个学习日` : "暂时还没有学习记录"}</span>
-        </div>
-        <div class="history-overview-stats">
-          <div><b>${history.activeDays}</b><small>活跃天数</small></div>
-          <div><b>${history.totalReviews}</b><small>累计复习</small></div>
-          <div><b>${history.streak}</b><small>连续学习</small></div>
-        </div>
-      </div>
-      <div class="history-day-list">
-        ${days.map(day => {
-          const studiedWords = Number((day as any).words ?? (day as any).learnedWords ?? 0);
-          const reviews = Number((day as any).reviews ?? (day as any).totalReviews ?? 0);
-          return `
-            <article class="history-day-card">
-              <div class="history-day-date">${escapeHtml(formatDate(day.date))}</div>
-              <div class="history-day-summary"><strong>${studiedWords} 个单词</strong><span>${reviews} 次复习</span></div>
-              <div class="history-rating-summary">
-                <span>Again <b>${day.again}</b></span>
-                <span>Hard <b>${day.hard}</b></span>
-                <span>Good <b>${day.good}</b></span>
-                <span>Easy <b>${day.easy}</b></span>
-              </div>
-              <div class="history-day-accuracy">正确率 <strong>${Number(day.accuracy ?? 0)}%</strong></div>
-            </article>`;
-        }).join("") || `<div class="history-empty"><h2>还没有学习记录</h2><p>开始第一次学习后，这里会按天显示你的学习数据。</p></div>`}
-      </div>`;
-  } catch {
-    container.innerHTML = `<div class="history-empty"><h2>暂时无法读取历史</h2><p>请登录并确认网络连接正常。</p></div>`;
-  }
-}
+import { emptyState, escapeHtml, pageShell } from "./shell";
 
 function formatDate(value: string) {
-  const [year, month, day] = value.split("-");
-  return `${year}/${month}/${day}`;
+  const date = new Date(`${value}T00:00:00`);
+  if (!Number.isFinite(date.getTime())) return value;
+  return new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "short" }).format(date);
 }
 
-function escapeHtml(value: string) { return value.replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#039;" }[ch]!)); }
+export async function mountHistory(root: HTMLElement) {
+  try {
+    const [history, user] = await Promise.all([getStudyHistory(30), getAccount()]);
+    const days = history.days.filter(day => day.totalReviews > 0 || day.learnedWords > 0).slice().reverse();
+    const body = `<section class="panel" id="history-page"><div class="history-overview"><div class="history-overview-title"><strong>最近 30 天</strong><span>${days.length ? `${days.length} 个学习日` : "还没有学习记录"}</span></div><div class="history-overview-stats"><div><b>${history.activeDays}</b><small>活跃天数</small></div><div><b>${history.totalReviews}</b><small>累计复习</small></div><div><b>${history.streak}</b><small>连续天数</small></div></div></div><div class="history-day-list">${days.map(day => `<article class="history-day-card"><div class="history-day-main"><div class="history-day-date">${escapeHtml(formatDate(day.date))}</div><div class="history-day-summary"><strong>${day.learnedWords} 个新词</strong><span>${day.totalReviews} 次复习</span><span>重来 ${day.again}</span><span>困难 ${day.hard}</span><span>良好 ${day.good}</span><span>简单 ${day.easy}</span></div></div><div class="history-day-progress"><div class="history-day-track"><span style="width:${Math.max(0, Math.min(100, day.accuracy))}%"></span></div><div class="history-day-caption"><span>正确掌握率</span><b>${day.accuracy}%</b></div></div></article>`).join("") || emptyState("还没有学习记录", "完成第一次学习后，这里会按天显示复习与掌握情况。")}</div></section>`;
+    root.innerHTML = pageShell({ active: "/history", title: "学习历史", subtitle: "按天查看新词、FSRS 评分和正确掌握率。", user, body, className: "history-page" });
+  } catch (error) {
+    root.innerHTML = pageShell({ active: "/history", title: "学习历史", subtitle: "按天查看你的学习记录。", body: emptyState("暂时无法读取历史", error instanceof Error ? error.message : "请确认网络连接后重试。") });
+  }
+}
